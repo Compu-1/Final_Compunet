@@ -1,6 +1,5 @@
 # 🎟️ Sistema Distribuido de Reserva de Boletas con ZeroC Ice (Java Backend & Vanilla JS Webpack)
 
-Proyecto distribuido de arquitectura cliente-servidor desarrollado para el curso **Computación en Internet I (`09810 - TIC`)** de la **Universidad Icesi**.
 
 ---
 
