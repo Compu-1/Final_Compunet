@@ -1,11 +1,17 @@
 package co.icesi.booking.server;
 
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import com.zeroc.Ice.Current;
 
@@ -23,13 +29,32 @@ import BookingApp.SeatNotFoundException;
 import BookingApp.SeatState;
 import BookingApp.SeatZone;
 
+/**
+ * Servant del servicio de reservas.
+ *
+ * Modelo de concurrencia:
+ * Ice atiende cada petición en un hilo distinto de su thread pool (hasta 100 hilos),
+ * así que varias peticiones pueden ejecutar métodos de este objeto al mismo tiempo.
+ * Todo el estado compartido (seatsMap, bookingsList, eventInfo) se protege con el
+ * monitor de este objeto: cada método público es {@code synchronized}, por lo que
+ * solo un hilo a la vez puede leer o modificar el inventario.
+ *
+ * Así la secuencia "verificar que la silla está libre -> marcarla como LOCKED"
+ * es atómica y es imposible que dos clientes bloqueen o compren la misma silla.
+ */
 public class BookingServiceImpl implements BookingService {
 
     public static final long DEFAULT_LOCK_DURATION_SECONDS = 90;
+    private static final String CODE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
     private final EventInfo eventInfo;
     private final Map<String, Seat> seatsMap = new HashMap<>();
     private final List<BookingRecord> bookingsList = new ArrayList<>();
+    private final Set<String> usedBookingCodes = new HashSet<>();
+    private final SecureRandom random = new SecureRandom();
+
+    // Hilo que libera en el servidor los bloqueos vencidos (RF-3), aunque nadie consulte la silla.
+    private final ScheduledExecutorService expirationSweeper;
 
     public BookingServiceImpl() {
         this.eventInfo = new EventInfo(
@@ -41,11 +66,24 @@ public class BookingServiceImpl implements BookingService {
                 120000.0, 75000.0, 45000.0
         );
         initSeats();
+
+        expirationSweeper = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "lock-expiration-sweeper");
+            t.setDaemon(true);
+            return t;
+        });
+        expirationSweeper.scheduleAtFixedRate(this::releaseExpiredLocks, 1, 1, TimeUnit.SECONDS);
     }
+
+    // ------------------------------------------------------------------
+    // Métodos privados: siempre se llaman desde un método synchronized,
+    // es decir, con el monitor ya adquirido.
+    // ------------------------------------------------------------------
 
     private void initSeats() {
         seatsMap.clear();
         bookingsList.clear();
+        usedBookingCodes.clear();
 
         createSeatsForZone("A", 1, 10, SeatZone.ZONEVIP, 120000.0);
         createSeatsForZone("B", 1, 10, SeatZone.ZONEVIP, 120000.0);
@@ -83,8 +121,14 @@ public class BookingServiceImpl implements BookingService {
 
     private boolean isLockExpired(Seat seat) {
         if (seat.state != SeatState.LOCKED) return false;
-        long elapsedSeconds = (System.currentTimeMillis() - seat.lockTimestamp) / 1000L;
-        return elapsedSeconds > seat.lockDurationSeconds;
+        long elapsedMillis = System.currentTimeMillis() - seat.lockTimestamp;
+        return elapsedMillis >= seat.lockDurationSeconds * 1000L;
+    }
+
+    private void freeSeat(Seat seat) {
+        seat.state = SeatState.AVAILABLE;
+        seat.lockedByClientId = "";
+        seat.lockTimestamp = 0L;
     }
 
     private void updateEventCounters() {
@@ -106,54 +150,98 @@ public class BookingServiceImpl implements BookingService {
         eventInfo.bookedSeats = booked;
     }
 
-    @Override
-    public EventInfo getEventInfo(Current current) {
-        updateEventCounters();
-        return eventInfo;
-    }
-
-    @Override
-    public Seat[] getAllSeats(Current current) {
-        List<Seat> list = new ArrayList<>(seatsMap.values());
-        list.sort(Comparator.comparing((Seat s) -> s.row).thenComparingInt(s -> s.number));
-        return list.toArray(new Seat[0]);
-    }
-
-    @Override
-    public Seat[] getSeatsByZone(SeatZone zone, Current current) {
-        List<Seat> list = new ArrayList<>();
-        for (Seat s : seatsMap.values()) {
-            if (s.zone == zone) {
-                list.add(s);
-            }
-        }
-        list.sort(Comparator.comparing((Seat s) -> s.row).thenComparingInt(s -> s.number));
-        return list.toArray(new Seat[0]);
-    }
-
-    @Override
-    public Seat getSeat(String seatId, Current current) throws SeatNotFoundException {
-        Seat seat = seatsMap.get(seatId);
+    private Seat findSeat(String seatId) throws SeatNotFoundException {
+        Seat seat = seatId == null ? null : seatsMap.get(seatId);
         if (seat == null) {
             throw new SeatNotFoundException("Silla no encontrada en inventario: " + seatId);
         }
         return seat;
     }
 
+    /**
+     * Ice serializa el valor de retorno DESPUÉS de que el método termina (ya sin el monitor).
+     * Por eso se devuelven copias: si se devolviera el objeto real, otro hilo podría
+     * modificarlo mientras Ice lo está enviando por la red.
+     */
+    private Seat[] sortedCopies(List<Seat> seats) {
+        seats.sort(Comparator.comparing((Seat s) -> s.row).thenComparingInt(s -> s.number));
+        Seat[] result = new Seat[seats.size()];
+        for (int i = 0; i < result.length; i++) {
+            result[i] = seats.get(i).clone();
+        }
+        return result;
+    }
+
+    private String generateBookingCode() {
+        String code;
+        do {
+            StringBuilder sb = new StringBuilder("RES-");
+            for (int i = 0; i < 6; i++) {
+                sb.append(CODE_CHARS.charAt(random.nextInt(CODE_CHARS.length())));
+            }
+            code = sb.toString();
+        } while (!usedBookingCodes.add(code));
+        return code;
+    }
+
+    // ------------------------------------------------------------------
+    // Liberación automática de bloqueos vencidos (ejecutada cada segundo).
+    // ------------------------------------------------------------------
+
+    synchronized void releaseExpiredLocks() {
+        for (Seat seat : seatsMap.values()) {
+            if (isLockExpired(seat)) {
+                System.out.printf("[LOCK-EXPIRED] El bloqueo de la silla %s (cliente %s) expiró. Liberando.%n",
+                        seat.id, seat.lockedByClientId);
+                freeSeat(seat);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Operaciones remotas
+    // ------------------------------------------------------------------
+
     @Override
-    public LockResult lockSeat(String seatId, String clientId, Current current)
+    public synchronized EventInfo getEventInfo(Current current) {
+        updateEventCounters();
+        return eventInfo.clone();
+    }
+
+    @Override
+    public synchronized Seat[] getAllSeats(Current current) {
+        return sortedCopies(new ArrayList<>(seatsMap.values()));
+    }
+
+    @Override
+    public synchronized Seat[] getSeatsByZone(SeatZone zone, Current current) {
+        List<Seat> list = new ArrayList<>();
+        for (Seat s : seatsMap.values()) {
+            if (s.zone == zone) {
+                list.add(s);
+            }
+        }
+        return sortedCopies(list);
+    }
+
+    @Override
+    public synchronized Seat getSeat(String seatId, Current current) throws SeatNotFoundException {
+        return findSeat(seatId).clone();
+    }
+
+    @Override
+    public synchronized LockResult lockSeat(String seatId, String clientId, Current current)
             throws SeatNotFoundException, SeatNotAvailableException {
 
-        Seat seat = seatsMap.get(seatId);
-        if (seat == null) {
-            throw new SeatNotFoundException("Silla no encontrada: " + seatId);
+        Seat seat = findSeat(seatId);
+        if (clientId == null || clientId.isEmpty()) {
+            throw new SeatNotAvailableException("Se requiere un identificador de cliente para bloquear una silla.");
         }
 
         // Si estaba bloqueada pero expiró el tiempo de retención, liberarla
-        if (seat.state == SeatState.LOCKED && isLockExpired(seat)) {
+        if (isLockExpired(seat)) {
             System.out.printf("[LOCK-EXPIRED] El bloqueo de la silla %s expiró. Liberando.%n", seatId);
-            seat.state = SeatState.AVAILABLE;
-            seat.lockedByClientId = "";
+            freeSeat(seat);
         }
 
         // Validación de disponibilidad
@@ -167,10 +255,13 @@ public class BookingServiceImpl implements BookingService {
             throw new SeatNotAvailableException(String.format("La silla %s ya no se encuentra disponible (Estado: %s).", seatId, seat.state));
         }
 
-        // Simulación de latencia de red / I/O en base de datos (No remover)
+        // Simulación de latencia de red / I/O en base de datos (No remover).
+        // Ocurre dentro de la sección crítica: ningún otro hilo puede ver la silla
+        // como AVAILABLE mientras este hilo todavía no la ha marcado como LOCKED.
         try {
             Thread.sleep(25);
-        } catch (InterruptedException ignored) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
 
         seat.state = SeatState.LOCKED;
@@ -186,18 +277,13 @@ public class BookingServiceImpl implements BookingService {
     }
 
     @Override
-    public boolean releaseSeat(String seatId, String clientId, Current current) throws SeatNotFoundException {
-        Seat seat = seatsMap.get(seatId);
-        if (seat == null) {
-            throw new SeatNotFoundException("Silla no encontrada: " + seatId);
-        }
+    public synchronized boolean releaseSeat(String seatId, String clientId, Current current) throws SeatNotFoundException {
+        Seat seat = findSeat(seatId);
 
         // Solo puede liberar el cliente que la bloqueó o si ya expiró
         if (seat.state == SeatState.LOCKED) {
-            if (clientId.equals(seat.lockedByClientId) || isLockExpired(seat)) {
-                seat.state = SeatState.AVAILABLE;
-                seat.lockedByClientId = "";
-                seat.lockTimestamp = 0L;
+            if ((clientId != null && clientId.equals(seat.lockedByClientId)) || isLockExpired(seat)) {
+                freeSeat(seat);
                 System.out.printf("[RELEASE-OK] Silla %s liberada por cliente: %s%n", seatId, clientId);
                 return true;
             }
@@ -206,50 +292,60 @@ public class BookingServiceImpl implements BookingService {
     }
 
     @Override
-    public BookingResult confirmBooking(String[] seatIds, String clientId, String customerName, String customerEmail, Current current)
+    public synchronized BookingResult confirmBooking(String[] seatIds, String clientId, String customerName, String customerEmail, Current current)
             throws InvalidBookingException, BookingException {
 
         if (seatIds == null || seatIds.length == 0) {
             throw new InvalidBookingException("Debe seleccionar al menos una silla para completar la reserva.");
         }
+        if (clientId == null || clientId.isEmpty()) {
+            throw new InvalidBookingException("Se requiere un identificador de cliente.");
+        }
         if (customerName == null || customerName.trim().isEmpty()) {
             throw new InvalidBookingException("El nombre del comprador es obligatorio.");
         }
-        if (customerEmail == null || !customerEmail.contains("@")) {
+        if (customerEmail == null || !customerEmail.trim().matches("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")) {
             throw new InvalidBookingException("El correo electrónico del comprador es inválido.");
+        }
+
+        // Elimina ids repetidos para no cobrar dos veces la misma silla
+        Set<String> uniqueIds = new LinkedHashSet<>();
+        for (String id : seatIds) {
+            uniqueIds.add(id);
         }
 
         double totalAmount = 0.0;
         List<Seat> validatedSeats = new ArrayList<>();
 
-        // Paso 1: Validación preliminar de las sillas
-        for (String seatId : seatIds) {
-            Seat seat = seatsMap.get(seatId);
-            if (seat == null) {
-                throw new SeatNotFoundException("Silla no existe: " + seatId);
-            }
+        // Paso 1: validar TODAS las sillas antes de modificar alguna.
+        // Cada silla debe estar bloqueada por este mismo cliente y con el bloqueo vigente.
+        for (String seatId : uniqueIds) {
+            Seat seat = findSeat(seatId);
             if (seat.state == SeatState.BOOKED) {
                 throw new BookingException("La silla " + seatId + " ya fue vendida definitivamente.");
             }
-            if (seat.state == SeatState.LOCKED) {
-                if (isLockExpired(seat)) {
-                    throw new LockExpiredException("El bloqueo temporal de la silla " + seatId + " ha expirado.");
-                }
-                if (!clientId.equals(seat.lockedByClientId)) {
-                    throw new BookingException("La silla " + seatId + " se encuentra bloqueada por otro comprador.");
-                }
+            if (seat.state != SeatState.LOCKED) {
+                throw new LockExpiredException("La silla " + seatId + " no está retenida a su nombre. Selecciónela de nuevo.");
+            }
+            if (!clientId.equals(seat.lockedByClientId)) {
+                throw new BookingException("La silla " + seatId + " se encuentra bloqueada por otro comprador.");
+            }
+            if (isLockExpired(seat)) {
+                throw new LockExpiredException("El bloqueo temporal de la silla " + seatId + " ha expirado.");
             }
             totalAmount += seat.price;
             validatedSeats.add(seat);
         }
 
-        // Paso 2: Confirmación y cambio a BOOKED (Proceso no atómico)
+        // Paso 2: confirmar. Como todo el método es synchronized, la validación y el
+        // cambio a BOOKED ocurren como una sola operación atómica (todo o nada).
         for (Seat s : validatedSeats) {
             s.state = SeatState.BOOKED;
             s.lockedByClientId = clientId;
         }
 
-        String bookingCode = "RES-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        String[] bookedIds = uniqueIds.toArray(new String[0]);
+        String bookingCode = generateBookingCode();
         long now = System.currentTimeMillis();
 
         BookingRecord record = new BookingRecord(
@@ -258,27 +354,27 @@ public class BookingServiceImpl implements BookingService {
                 clientId,
                 customerName.trim(),
                 customerEmail.trim(),
-                seatIds,
+                bookedIds,
                 totalAmount,
                 now
         );
         bookingsList.add(record);
 
         System.out.printf("[BOOKING-CONFIRMED] Código: %s | Cliente: %s (%s) | %d sillas | Total: $%,.0f COP%n",
-                bookingCode, customerName, clientId, seatIds.length, totalAmount);
+                bookingCode, customerName, clientId, bookedIds.length, totalAmount);
 
         return new BookingResult(
                 true,
                 bookingCode,
                 "Reserva confirmada con éxito. Disfrute del evento.",
-                seatIds,
+                bookedIds,
                 totalAmount,
                 now
         );
     }
 
     @Override
-    public Seat[] getMyLockedSeats(String clientId, Current current) {
+    public synchronized Seat[] getMyLockedSeats(String clientId, Current current) {
         List<Seat> list = new ArrayList<>();
         if (clientId != null && !clientId.isEmpty()) {
             for (Seat s : seatsMap.values()) {
@@ -287,16 +383,16 @@ public class BookingServiceImpl implements BookingService {
                 }
             }
         }
-        return list.toArray(new Seat[0]);
+        return sortedCopies(list);
     }
 
     @Override
-    public BookingRecord[] getMyBookings(String clientId, Current current) {
+    public synchronized BookingRecord[] getMyBookings(String clientId, Current current) {
         List<BookingRecord> list = new ArrayList<>();
         if (clientId != null && !clientId.isEmpty()) {
             for (BookingRecord b : bookingsList) {
                 if (clientId.equals(b.clientId)) {
-                    list.add(b);
+                    list.add(b.clone());
                 }
             }
         }
@@ -304,7 +400,7 @@ public class BookingServiceImpl implements BookingService {
     }
 
     @Override
-    public void resetSeats(Current current) {
+    public synchronized void resetSeats(Current current) {
         initSeats();
         System.out.println("[RESET] Inventario y reservas reiniciadas a estado de fábrica.");
     }
