@@ -1,0 +1,101 @@
+.seatmap { overflow-x: auto; }
+
+.seatmap__stage {
+  margin: 0 auto 16px;
+  max-width: 420px;
+  padding: 6px;
+  text-align: center;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--color-muted);
+  border: 2px dashed var(--color-border);
+  border-radius: 6px;
+}
+
+.seatmap__zone { margin-bottom: 14px; }
+
+.seatmap__zone-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.seatmap__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.seatmap__row-label {
+  width: 18px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--color-muted);
+}
+
+/* ===== Silla ===== */
+.seat {
+  width: 36px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: 6px 6px 3px 3px;
+  border: 1.5px solid var(--color-text);
+  background: var(--seat-available);
+  color: var(--color-text);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: transform 0.1s, background 0.15s;
+}
+.seat:hover:not(:disabled) { transform: translateY(-2px); background: #eef0ff; }
+.seat:disabled { cursor: not-allowed; }
+
+.seat--mine {
+  background: var(--seat-mine);
+  border-color: var(--seat-mine);
+  color: #fff;
+  font-weight: 700;
+}
+.seat--mine:hover:not(:disabled) { background: #6f778c; }
+
+.seat--locked {
+  background: var(--seat-locked);
+  border-style: dashed;
+  border-color: #aab0c4;
+  color: #aab0c4;
+}
+
+.seat--booked {
+  background: var(--seat-booked);
+  border-color: var(--seat-booked);
+  color: #fff;
+}
+
+/* Mientras espera la respuesta del servidor */
+.seat--pending {
+  animation: seat-pulse 0.8s ease-in-out infinite;
+  cursor: progress;
+}
+@keyframes seat-pulse { 50% { opacity: 0.4; } }
+
+/* ===== Leyenda ===== */
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  font-size: 0.8rem;
+}
+
+.legend__item { display: flex; align-items: center; gap: 6px; }
+
+.legend .seat {
+  width: 22px;
+  height: 18px;
+  pointer-events: none;
+}
