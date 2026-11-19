@@ -5,7 +5,8 @@
   "private": true,
   "scripts": {
     "start": "webpack serve --mode development",
-    "build": "webpack --mode production"
+    "build": "webpack --mode production",
+    "slice": "slice2js ../codigo_base/common/src/main/slice/BookingService.ice --output-dir src/generated"
   },
   "keywords": [],
   "author": "",

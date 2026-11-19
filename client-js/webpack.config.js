@@ -41,4 +41,8 @@ module.exports = (env, argv) => ({
 
   // La librería ice pesa ~1 MB; se desactiva el aviso de tamaño para no ensuciar la salida
   performance: { hints: false },
+
+  // El código generado por slice2js usa 'require' de forma dinámica para funcionar
+  // también en Node; en el navegador no se usa esa rama, así que el aviso se ignora.
+  ignoreWarnings: [{ module: /generated/, message: /Critical dependency/ }],
 });
